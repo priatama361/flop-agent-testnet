@@ -1,0 +1,18 @@
+﻿{
+  "name": "flop-auto-agent",
+  "version": "1.0.0",
+  "description": "Automated FLOP Testnet inference farmer and async faucet refiller",
+  "type": "module",
+  "scripts": {
+    "farm": "node auto-farm1.mjs",
+    "claim": "node klaim_flop.mjs"
+  },
+  "dependencies": {
+    "@flop-labs/cli": "^0.12.1",
+    "@flop-labs/sdk": "^0.17.1",
+    "@polkadot/keyring": "^14.0.3",
+    "@polkadot/util": "^14.0.3",
+    "@polkadot/util-crypto": "^14.0.3",
+    "dotenv": "^18.0.10"
+  }
+}
