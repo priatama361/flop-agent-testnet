@@ -1,4 +1,4 @@
-﻿/**
+/**
  * auto-farm1.mjs — Automated FLOP Testnet Inference Farmer
  *
  * Configuration via .env:
@@ -30,9 +30,9 @@ const MAILBOX_URL = process.env.FLOP_MAILBOX || 'https://mailbox.testnet.flop.ne
 const EXPLORER_URL = process.env.FLOP_EXPLORER || 'https://testnet.flopscan.io';
 
 const STOP_FLOP = Number(process.env.FLOP_STOP_FLOP || 2.0);
-const FEE_BUFFER_FLOP = 0.05; // Ruang untuk fee extrinsic di atas batas stop
-const MAX_TOKENS = 256;
-const TURN_PAUSE_MS = 20_000;
+const FEE_BUFFER_FLOP = 0.05;
+const MAX_TOKENS = Number(process.env.FLOP_MAX_TOKENS || 256);
+const TURN_PAUSE_MS = Number(process.env.FLOP_TURN_PAUSE_MS || 20_000);
 
 const SESSION_TIMEOUT_MS = Number(process.env.FLOP_SESSION_TIMEOUT_MS || 600_000);
 
@@ -49,7 +49,7 @@ const pause = (ms) => new Promise((r) => setTimeout(r, ms));
 const toFlop = (raw) => Number(raw) / 1e18;
 const minerCooldowns = new Map();
 let lastMiner = '';
-let preparedChannelId = null; // channelId dari onPrepared, cadangan bila error tanpa err.channelId
+let preparedChannelId = null;
 
 const nativeFetch = globalThis.fetch;
 globalThis.fetch = function fetchWithTimeout(input, init) {
@@ -112,7 +112,7 @@ async function connectHealthyFast(rpc, pin) {
     const settled = await Promise.allSettled(Array.from({ length: 8 }, () => probe(rpc, pin)));
     const answers = settled.filter((s) => s.status === 'fulfilled').map((s) => s.value);
     const candidates = answers
-      .filter((c) => c.best - c.fin < 32) // gap finality masuk akal
+      .filter((c) => c.best - c.fin < 32)
       .sort((a, b) => b.fin - a.fin);
 
     if (candidates.length) {
@@ -126,15 +126,15 @@ async function connectHealthyFast(rpc, pin) {
     }
 
     if (answers[0] && !fallback) fallback = answers.sort((a, b) => b.fin - a.fin)[0];
-    console.log(`[RPC ${round}] ${answers.length}/8 menjawab; belum ada node dengan finality wajar`);
+    console.log(`[RPC ${round}] ${answers.length}/8 menjawab; waiting for healthy finality...`);
     for (const c of answers) if (c !== fallback) await c.api.disconnect().catch(() => {});
     await pause(2_000);
   }
   if (fallback) {
-    console.warn('[RPC] memakai node terbaik yang tersedia; signing akan ditolak bila head masih basi.');
+    console.warn('[RPC] Using best available fallback node; signing will pause until finalized head catches up.');
     return fallback.api;
   }
-  throw new Error('tidak ada node RPC yang bisa dipakai');
+  throw new Error('No healthy RPC nodes available');
 }
 
 async function assertSane(api) {
@@ -159,18 +159,18 @@ async function calibrateClock(api, log) {
     await pause(250);
   }
   if (samples.length < 3) {
-    log('[jam] sampel timestamp tidak cukup; koreksi jam dilewati.');
+    log('[jam] Insufficient timestamp samples; skipping clock calibration.');
     return 0;
   }
   samples.sort((a, b) => a - b);
   const skew = Math.max(-10_000, Math.min(10_000, samples[Math.floor(samples.length * 0.1)]));
   if (Math.abs(skew) < 1_500) {
-    log(`[jam] selisih terhadap rantai ${skew} ms; tidak perlu koreksi.`);
+    log(`[jam] Drift against chain is ${skew} ms; no adjustment needed.`);
     return 0;
   }
   const nativeNow = Date.now.bind(Date);
   Date.now = () => nativeNow() - skew;
-  log(`[jam] jam mesin ${skew > 0 ? 'di depan' : 'di belakang'} rantai ${(Math.abs(skew) / 1000).toFixed(2)} s; Date.now() dikoreksi untuk proses ini.`);
+  log(`[jam] jam mesin ${skew > 0 ? 'di depan' : 'di belakang'} rantai ${(Math.abs(skew) / 1000).toFixed(2)} s; Date.now() adjusted Date.now().`);
   return skew;
 }
 
@@ -347,8 +347,8 @@ async function start() {
 
   let api = await connectHealthyFast(rpc, net.expectedGenesisHash);
   await calibrateClock(api, (m) => console.log(m));
-  console.log('Dompet aktif :', pair.address);
-  console.log('Batas stop   :', STOP_FLOP, 'FLOP');
+  console.log('Active wallet  :', pair.address);
+  console.log('Stop threshold :', STOP_FLOP, 'FLOP');
 
   const pending = new Map();
 
@@ -358,9 +358,9 @@ async function start() {
       if (ch && ch.state !== 'Closed') pending.set(id, { escrow: ch.escrow, endBlock: ch.endBlock });
     } catch {  }
   }
-  if (pending.size) console.log(`Channel terbuka dari sesi sebelumnya: ${pending.size}`);
+  if (pending.size) console.log(`Open channels recovered from previous session: ${pending.size}`);
 
-  let runtimeCache = new Map(); // key: miner|model|seconds
+  let runtimeCache = new Map();
   let liveCache = { at: 0, map: new Map() };
 
   async function liveMap(force = false) {
@@ -372,8 +372,8 @@ async function start() {
           m.ready && !m.gasPaused &&
           !m.waiting &&
           m.capacity_fits !== false &&
-          (m.capacity_free_slots ?? 0) >= 2 &&   // jangan pilih miner yang hampir penuh
-          (m.latencyMs ?? 0) <= 1_500            // dan/atau lambat menjawab
+          (m.capacity_free_slots ?? 0) >= 2 &&
+          (m.latencyMs ?? 0) <= 1_500
         )
         .map((m) => [m.miner, m])
     );
@@ -389,14 +389,14 @@ async function start() {
           const ch = await readChannel(api, id);
           if (ch && ch.state !== 'Closed') {
             pending.set(id, { escrow: ch.escrow, endBlock: ch.endBlock });
-            console.log(`[REKONSILIASI] channel ${id.slice(0, 12)}â€¦ masih ${ch.state}; escrow ${toFlop(ch.escrow).toFixed(4)} FLOP`);
+            console.log(`[REKONSILIASI] channel ${id.slice(0, 12)}... masih ${ch.state}; escrow ${toFlop(ch.escrow).toFixed(4)} FLOP`);
           }
         } catch {  }
       }
     } catch {  }
   }
 
-  const healthCache = new Map(); // endpoint -> { at, ok }
+  const healthCache = new Map();
   async function minerHealthy(info) {
     const now = Date.now();
     const hit = healthCache.get(info.endpoint);
@@ -416,7 +416,7 @@ async function start() {
   }
 
   
-  const evidenceCache = new Map(); // endpoint|enclaveKey -> timestamp lolos
+  const evidenceCache = new Map();
   async function endpointProven(candidate, identity) {
     const key = `${candidate.info.endpoint}|${candidate.offer.enclaveKey}`;
     const at = evidenceCache.get(key);
@@ -460,20 +460,20 @@ async function start() {
         const ch = await readChannel(api, id);
         if (!ch || ch.state === 'Closed') {
           pending.delete(id);
-          console.log(`[REKONSILIASI] ${id.slice(0, 12)}â€¦ sudah Closed, escrow kembali.`);
+          console.log(`[REKONSILIASI] ${id.slice(0, 12)}... is Closed; escrow released.`);
           continue;
         }
         if (ch.now <= ch.endBlock) continue;
-        console.log(`[REFUND] ${id.slice(0, 12)}â€¦ timeout di blok ${ch.now} (end ${ch.endBlock})`);
+        console.log(`[REFUND] ${id.slice(0, 12)}... timed out at block ${ch.now} (end ${ch.endBlock})`);
         const submitter = new FinalizedEraSubmitter(api, pair, true);
         const res = await submitter.submit('computeChannel', 'timeout', [hexToU8a(id)]);
         const ev = (res.events || []).find((e) => e.section === 'computeChannel' && e.method === 'TimedOutRefunded');
         const refundRaw = ev ? (ev.data.refunded ?? ev.data.escrow ?? ev.data[1] ?? null) : null;
-        const refundText = refundRaw != null ? `${toFlop(BigInt(refundRaw)).toFixed(4)} FLOP Â· ` : '';
-        console.log(`  OK Â· refund ${refundText}tx ${res.txHash}`);
+        const refundText = refundRaw != null ? `${toFlop(BigInt(refundRaw)).toFixed(4)} FLOP | ` : '';
+        console.log(`  OK | refund ${refundText}tx ${res.txHash}`);
         pending.delete(id);
       } catch (err) {
-        console.error(`  refund ${id.slice(0, 12)}â€¦ gagal: ${String(err?.message || err).slice(0, 160)}`);
+        console.error(`  refund ${id.slice(0, 12)}... gagal: ${String(err?.message || err).slice(0, 160)}`);
       }
     }
   }
@@ -550,7 +550,7 @@ async function start() {
           throw Object.assign(new Error(err.message), { staleBeforeSign: true });
         }
 
-        console.log(`\nMenjalankan sesi (${tryNo}/${maxTries}): ${candidate.info.model} @ ${candidate.info.endpoint} | escrow ${toFlop(candidate.offer.minEscrow).toFixed(4)} FLOP`);
+        console.log(`\nRunning session (${tryNo}/${maxTries}): ${candidate.info.model} @ ${candidate.info.endpoint} | escrow ${toFlop(candidate.offer.minEscrow).toFixed(4)} FLOP`);
 
         preparedChannelId = u8aToHex(channelIdV1(
           api.genesisHash.toU8a(),
@@ -578,7 +578,7 @@ async function start() {
         try {
           const diag = sdk.computeChannel.getDirectSessionDiagnostics?.(err);
           if (diag) {
-            console.error(`  tahap: ${diag.failure?.stage}/${diag.failure?.code} Â· pemulihan: ${diag.recovery?.stage}/${diag.recovery?.code}/${diag.recovery?.outcome}`);
+            console.error(`  tahap: ${diag.failure?.stage}/${diag.failure?.code} | pemulihan: ${diag.recovery?.stage}/${diag.recovery?.code}/${diag.recovery?.outcome}`);
           }
         } catch {  }
 
@@ -601,7 +601,7 @@ async function start() {
 
   let turn = 1;
   let lastFreshCheck = 0;
-  let identityCache = new Map(); // model -> Promise<identity>
+  let identityCache = new Map();
 
   while (true) {
 
@@ -649,14 +649,14 @@ async function start() {
     );
 
     if (effectiveFlop <= STOP_FLOP) {
-      console.log(`Saldo efektif menyentuh ${STOP_FLOP} FLOP. Script dihentikan.`);
+      console.log(`Effective balance reached ${STOP_FLOP} FLOP. Stopping farmer.`);
       break;
     }
 
     const budgetFlop = freeFlop - STOP_FLOP - FEE_BUFFER_FLOP;
     const budgetRaw = BigInt(Math.max(0, Math.floor(budgetFlop * 1e18)));
     if (budgetRaw <= 0n) {
-      console.log('Sisa saldo bebas tidak cukup untuk membuka channel baru. Menunggu refund channel terkunci...');
+      console.log('Free balance above stop threshold is insufficient for a new channel. Waiting for locked escrows...');
       await pause(TURN_PAUSE_MS);
       turn++;
       continue;
@@ -704,7 +704,7 @@ async function start() {
       lastMiner = candidate.offer.miner;
 
       const [usable, healthy] = await Promise.all([
-        isOfferUsable(api, candidate).catch(() => true), // biar submit yang memutuskan
+        isOfferUsable(api, candidate).catch(() => true),
         minerHealthy(info)
       ]);
       if (!usable) continue;
@@ -736,7 +736,7 @@ async function start() {
       recordMinerFailure(candidate.offer.miner, msg);
 
       if (outcome.stale) {
-        console.log(`  ${msg.slice(0, 160)} â€” menunggu finality segar...`);
+        console.log(`  ${msg.slice(0, 160)} â€” waiting for fresh finality window...`);
         staleWindow = true;
         break;
       }
@@ -760,11 +760,11 @@ async function start() {
       console.log(`Menunggu ${TURN_PAUSE_MS / 1000} detik untuk finalitas & rotasi miner...`);
       await pause(TURN_PAUSE_MS);
     } else if (staleWindow) {
-      await pause(2_500); // cek cepat: jendela finality segar bisa sangat singkat
+      await pause(2_500);
     } else if (candidates.length) {
-      await pause(1_000); // offer habis diambil bot lain; langsung cari batch berikutnya
+      await pause(1_000);
     } else {
-      await pause(1_500); // supply kosong; poll cepat supaya tidak kalah start
+      await pause(1_500);
     }
 
     turn++;
@@ -774,12 +774,12 @@ async function start() {
 }
 
 process.on('SIGINT', () => {
-  console.log('\nDihentikan oleh pengguna.');
+  console.log('\nStopped by user.');
   process.exit(0);
 });
 
 process.on('unhandledRejection', (err) => {
-  console.error('Unhandled rejection (diabaikan):', String(err?.message || err).slice(0, 200));
+  console.error('Unhandled rejection (ignored):', String(err?.message || err).slice(0, 200));
 });
 
 start().catch((err) => {

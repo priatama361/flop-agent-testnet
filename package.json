@@ -1,9 +1,10 @@
 ﻿{
   "name": "flop-auto-agent",
   "version": "1.0.0",
-  "description": "Automated FLOP Testnet inference farmer and async faucet refiller",
+  "description": "Automated FLOP Testnet inference farmer, async faucet refiller, and full cycle orchestrator",
   "type": "module",
   "scripts": {
+    "cycle": "node auto-cycle.mjs",
     "farm": "node auto-farm1.mjs",
     "claim": "node klaim_flop.mjs"
   },

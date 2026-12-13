@@ -2,9 +2,10 @@
  * klaim_flop.mjs — Automated FLOP Testnet Async Faucet Claimer
  *
  * Configuration via `.env`:
- *  - WALLET_PASSWORD  : Keystore JSON password (Required)
- *  - FLOP_WALLET_PATH : Path to keystore JSON file (Default: ./wallet.json)
- *  - FLOP_DAILY_LIMIT : Daily rolling claim cap in FLOP (Default: 1000)
+ *  - WALLET_PASSWORD    : Keystore JSON password (Required)
+ *  - FLOP_WALLET_PATH   : Path to keystore JSON file (Default: ./wallet.json)
+ *  - FLOP_DAILY_LIMIT   : Rolling 24h claim cap in FLOP (Default: 1000)
+ *  - FLOP_MAX_CLAIM_BAL : Stop claim if effective balance (free + locked) exceeds this FLOP threshold (Default: 3.0)
  */
 import 'dotenv/config';
 import * as sdk from '@flop-labs/sdk';
@@ -16,40 +17,83 @@ import { cryptoWaitReady } from '@polkadot/util-crypto';
 const WALLET_PATH = process.env.FLOP_WALLET_PATH || './wallet.json';
 const WALLET_PASSWORD = process.env.WALLET_PASSWORD;
 const DAILY_CLAIM_LIMIT = Number(process.env.FLOP_DAILY_LIMIT || 1000);
+const MAX_BALANCE_TO_CLAIM = Number(process.env.FLOP_MAX_CLAIM_BAL || 3.0);
+const INDEXER_URL = process.env.FLOP_INDEXER_URL || 'https://flopmesh.com';
+const EXPLORER_URL = process.env.FLOP_EXPLORER || 'https://flopscan.io';
 const STARTER_GRANT = 1;
 const STATE_FILE = './claim-state.json';
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 const pause = (ms) => new Promise((r) => setTimeout(r, ms));
 const toFlop = (raw) => Number(raw) / 1e18;
 
-function toBigInt(n) {
-  if (typeof n === 'bigint') return n;
-  if (typeof n === 'number') return BigInt(Math.floor(n));
-  if (typeof n === 'string' && n.trim() !== '') return BigInt(n);
-  return 0n;
+async function getEffectiveBalanceFlop(address) {
+  try {
+    const [acctRes, openRes] = await Promise.all([
+      fetch(`${INDEXER_URL}/api/account?address=${encodeURIComponent(address)}`, {
+        signal: AbortSignal.timeout(8_000)
+      }),
+      fetch(`${EXPLORER_URL}/api/compute-channels?agent=${encodeURIComponent(address)}&status=open&limit=100`, {
+        signal: AbortSignal.timeout(8_000)
+      }).catch(() => null)
+    ]);
+
+    if (!acctRes.ok) return null;
+    const acctData = await acctRes.json();
+    const freeFlop = Number(acctData?.freeFlop ?? 0);
+    const reservedFlop = Number(acctData?.reservedFlop ?? 0);
+
+    let openEscrowFlop = 0;
+    if (openRes && openRes.ok) {
+      const openBody = await openRes.json();
+      for (const ch of (openBody?.data || [])) {
+        openEscrowFlop += Number(ch?.escrow || 0) / 1e18;
+      }
+    }
+
+    const lockedFlop = Math.max(reservedFlop, openEscrowFlop);
+    return {
+      freeFlop,
+      lockedFlop,
+      effectiveFlop: freeFlop + lockedFlop
+    };
+  } catch {
+    return null;
+  }
 }
 
 async function loadState() {
   try {
     const data = await readFile(STATE_FILE, 'utf8');
-    return JSON.parse(data);
+    const parsed = JSON.parse(data);
+    return {
+      pendingNonce: parsed.pendingNonce || null,
+      claims: Array.isArray(parsed.claims) ? parsed.claims : []
+    };
   } catch {
-    return { totalClaimed: '0', lastClaimDate: '', pendingNonce: null, claims: [] };
+    return { pendingNonce: null, claims: [] };
   }
+}
+
+function getTotalClaimedLast24h(claims) {
+  const cutoff = Date.now() - DAY_MS;
+  return claims
+    .filter((c) => new Date(c.date).getTime() >= cutoff)
+    .reduce((sum, c) => sum + Number(c.amount || 0), 0);
 }
 
 async function saveState(state) {
   try {
     await writeFile(STATE_FILE, JSON.stringify(state, null, 2));
-  } catch { /* ignore write error */ }
+  } catch {}
 }
 
 async function start() {
   if (!WALLET_PASSWORD) {
-    throw new Error('WALLET_PASSWORD is missing in .env. Copy .env.example to .env and set your keystore password.');
+    throw new Error('WALLET_PASSWORD environment variable is not set');
   }
   if (!existsSync(WALLET_PATH)) {
-    throw new Error(`Keystore file not found at "${WALLET_PATH}". Place your JSON wallet there or set FLOP_WALLET_PATH in .env.`);
+    throw new Error(`Wallet file not found at "${WALLET_PATH}"`);
   }
 
   await cryptoWaitReady();
@@ -59,59 +103,68 @@ async function start() {
   pair.decodePkcs8(WALLET_PASSWORD);
 
   const address = pair.address;
-  console.log('Active wallet :', address);
-  console.log('Keystore file :', WALLET_PATH);
+  console.log('Wallet:', address);
 
-  let state = await loadState();
-  const today = new Date().toISOString().slice(0, 10);
+  const state = await loadState();
+  let totalClaimedLast24h = getTotalClaimedLast24h(state.claims);
+  const initialClaimedFlop = totalClaimedLast24h;
+  let stopReason = 'none';
 
-  if (state.lastClaimDate !== today) {
-    state = {
-      totalClaimed: '0',
-      lastClaimDate: today,
-      pendingNonce: null,
-      claims: []
-    };
-    console.log('New UTC day detected: daily claim counter reset.');
+  const bal = await getEffectiveBalanceFlop(address);
+  if (bal !== null && bal.effectiveFlop > MAX_BALANCE_TO_CLAIM && !state.pendingNonce) {
+    console.log(
+      `\nEffective balance is still ${bal.effectiveFlop.toFixed(4)} FLOP ` +
+      `(free: ${bal.freeFlop.toFixed(4)} + locked: ${bal.lockedFlop.toFixed(4)} > ${MAX_BALANCE_TO_CLAIM} FLOP threshold).`
+    );
+    console.log('Stopping claim until free + locked funds finish settling or refunding.');
+    return;
   }
 
-  const initialClaimedFlop = toFlop(toBigInt(state.totalClaimed));
-  console.log('\n=== Faucet Parameters ===');
-  console.log(`Starter grant : ${STARTER_GRANT} FLOP (new zero-balance accounts)`);
-  console.log(`Daily cap     : ${DAILY_CLAIM_LIMIT} FLOP (rolling 24h limit)`);
-  console.log(`Claimed today : ${initialClaimedFlop.toFixed(4)} / ${DAILY_CLAIM_LIMIT} FLOP`);
-  console.log('=========================\n');
-
-  const dailyCapRaw = BigInt(DAILY_CLAIM_LIMIT) * 10n ** 18n;
+  console.log('\n=== Faucet Info ===');
+  if (bal !== null) {
+    console.log(`Effective bal   : ${bal.effectiveFlop.toFixed(4)} FLOP (free ${bal.freeFlop.toFixed(4)} + locked ${bal.lockedFlop.toFixed(4)})`);
+  }
+  console.log(`Starter grant   : ${STARTER_GRANT} FLOP`);
+  console.log(`Rolling 24h cap : ${DAILY_CLAIM_LIMIT} FLOP`);
+  console.log(`Claimed (24h)   : ${initialClaimedFlop.toFixed(4)}/${DAILY_CLAIM_LIMIT} FLOP`);
+  console.log('===================\n');
 
   while (true) {
-    const currentClaimedRaw = toBigInt(state.totalClaimed);
-    if (currentClaimedRaw >= dailyCapRaw) {
-      console.log(`Daily limit of ${DAILY_CLAIM_LIMIT} FLOP reached. Stopping.`);
+    totalClaimedLast24h = getTotalClaimedLast24h(state.claims);
+
+    if (totalClaimedLast24h >= DAILY_CLAIM_LIMIT) {
+      console.log(`\nRolling 24h limit of ${DAILY_CLAIM_LIMIT} FLOP reached. Stopping.`);
+      stopReason = 'daily_limit_reached';
       break;
     }
 
-    console.log('Submitting async faucet claim request...');
+    console.log('\nSubmitting async faucet claim request...');
 
     let res;
     try {
-      res = await sdk.claimTestnetAgentFunds(address, {
+      const claimParams = {
         retryBusy: false,
         sign: (msg) => pair.sign(msg),
-        ...(state.pendingNonce ? { nonce: state.pendingNonce } : {})
-      });
+        async: true
+      };
+      if (state.pendingNonce !== null && state.pendingNonce !== undefined) {
+        claimParams.nonce = state.pendingNonce;
+      }
+      res = await sdk.claimTestnetAgentFunds(address, claimParams);
     } catch (e) {
-      console.error('Network/SDK error while claiming:', e?.message || e);
-      await pause(30_000);
+      const errorMsg = String(e?.message || e);
+      console.error('Claim request failed:', errorMsg);
+      if (/429|1015|cloudflare/i.test(errorMsg)) {
+        console.log('Rate limit detected (429/1015/Cloudflare). Cooling down for 5 minutes...');
+        await pause(300_000);
+      } else {
+        await pause(60_000);
+      }
       continue;
     }
 
     if (res?.outcome === 'accepted') {
-      const amountRaw = toBigInt(res?.amount || 0);
-      const amountFlop = toFlop(amountRaw);
-      const updatedTotalRaw = toBigInt(state.totalClaimed) + amountRaw;
-
-      state.totalClaimed = updatedTotalRaw.toString();
+      const amountFlop = toFlop(res?.amount || 0);
       state.pendingNonce = null;
       state.claims.push({
         amount: amountFlop,
@@ -120,64 +173,76 @@ async function start() {
       });
       await saveState(state);
 
+      totalClaimedLast24h = getTotalClaimedLast24h(state.claims);
       console.log('\n[ACCEPTED] Faucet claim succeeded!');
       console.log(`  Credited      : ${amountFlop.toFixed(4)} FLOP`);
       console.log(`  Tx Hash       : ${res?.txHash || 'pending finality'}`);
-      console.log(`  Claimed today : ${toFlop(updatedTotalRaw).toFixed(4)} / ${DAILY_CLAIM_LIMIT} FLOP`);
+      console.log(`  Claimed (24h) : ${totalClaimedLast24h.toFixed(4)}/${DAILY_CLAIM_LIMIT} FLOP`);
+
+      stopReason = 'claim_accepted';
       break;
     } else if (res?.outcome === 'unknown') {
       state.pendingNonce = res?.nonce || state.pendingNonce;
       await saveState(state);
 
-      const retryAfter = Number(res?.retryAfterSeconds) || 60;
-      console.log(`\n[UNKNOWN] Claim queued/pending reconciliation (nonce: ${state.pendingNonce}). Retrying in ${retryAfter}s...`);
+      const retryAfter = Number(res?.retryAfterSeconds) || 300;
+      console.log(`\n[UNKNOWN] Claim pending reconciliation (Nonce: ${state.pendingNonce}). Retrying in ${retryAfter}s...`);
       await pause(retryAfter * 1_000);
       continue;
     } else if (res?.outcome === 'refused') {
-      const reason = res?.reason || res?.error || 'unknown';
-      console.log(`\n[REFUSED] Reason: ${reason}`);
+      const reason = String(res?.reason || res?.error || 'unknown');
+      const fullError = `${reason} ${res?.error || ''}`;
+      console.log('\n[REFUSED] Reason: ' + reason);
 
-      if (reason === 'faucet_busy') {
-        const retryAfter = Number(res?.retryAfterSeconds) || 30;
-        console.log(`Queue busy. Waiting ${retryAfter}s as advised by server...`);
-        await pause(retryAfter * 1_000);
+      if (/429|1015|cloudflare/i.test(fullError) || res?.status === 429) {
+        console.log('Cloudflare rate limit (429/1015) detected. Cooling down for 5 minutes...');
+        await pause(300_000);
         continue;
       }
 
       if (reason === 'agent_spend_missing') {
-        console.log('Qualifying settled spend (>= 0.425 FLOP minerPaid / 0.50 FLOP gross) not met since last grant. Run auto-farm1.mjs first.');
+        console.log('Qualifying settled spend (>= 0.425 FLOP minerPaid) not met. Stopping.');
+        stopReason = 'agent_spend_missing';
         state.pendingNonce = null;
         await saveState(state);
         break;
       }
 
-      if (reason === 'daily_cap' || reason === 'faucet_busy_daily_limit' || reason === 'daily_limit_reached') {
-        const retryAfter = Number(res?.retryAfterSeconds) || 120;
-        console.log(`Shared or account daily cap reached. Waiting ${retryAfter}s...`);
-        await pause(retryAfter * 1_000);
+      if (reason === 'faucet_busy' || res?.status === 503) {
+        const retryAfter = Number(res?.retryAfterSeconds) || 30;
+        const jitter = Math.random() * 10 + 5;
+        const waitTime = Math.round(Math.max(retryAfter + 25, 65) + jitter);
+        console.log(`Faucet busy. Waiting ${waitTime}s (with jitter) before retrying...`);
+        await pause(waitTime * 1_000);
+        continue;
+      } else if (reason === 'faucet_busy_daily_limit' || reason === 'daily_limit_reached' || reason === 'daily_cap') {
+        stopReason = reason;
+        break;
+      } else {
+        console.log('Waiting 60s before retrying...');
+        await pause(60_000);
         continue;
       }
-
-      console.log('Unrecoverable refusal reason. Stopping claim script.');
-      state.pendingNonce = null;
-      await saveState(state);
-      break;
     } else if (res?.outcome === 'unavailable') {
-      console.log(`\n[UNAVAILABLE] ${res?.reason || ''} ${res?.error || ''}`);
+      console.log('\n[UNAVAILABLE] ' + (res?.reason || '') + ' ' + (res?.error || ''));
+      stopReason = 'faucet_unavailable';
       break;
     } else {
-      console.log('\n[INFO] Unexpected response:', JSON.stringify(res).slice(0, 300));
-      await pause(15_000);
+      console.log('\nUnexpected status:', JSON.stringify(res).slice(0, 300));
+      await pause(30_000);
     }
   }
 
-  const finalFlop = toFlop(toBigInt(state.totalClaimed)).toFixed(4);
+  const final24hFlop = getTotalClaimedLast24h(state.claims).toFixed(4);
   console.log('\n=== Claim Summary ===');
-  console.log(`Claimed today : ${finalFlop} / ${DAILY_CLAIM_LIMIT} FLOP`);
-  console.log(`State saved   : ${STATE_FILE}`);
+  console.log('Stop reason                  : ' + stopReason);
+  console.log('Claimed before first request : ' + initialClaimedFlop.toFixed(4) + ' FLOP');
+  console.log('Claimed in last 24 hours     : ' + final24hFlop + ' FLOP');
+  console.log('Daily limit                  : ' + DAILY_CLAIM_LIMIT + ' FLOP');
+  console.log('State saved to               : ' + STATE_FILE);
 }
 
 start().catch((err) => {
-  console.error('Fatal:', err?.message || err);
+  console.error('Fatal error:', err?.message || err);
   process.exitCode = 1;
 });
